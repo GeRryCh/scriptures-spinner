@@ -1,0 +1,12 @@
+{
+  "name": "scriptures-spinner",
+  "owner": { "name": "German Velibekov" },
+  "description": "Claude Code mod: short Bible phrases in place of the spinner verbs",
+  "plugins": [
+    {
+      "name": "scriptures-spinner",
+      "source": "./",
+      "description": "/scriptures-spinner: short Bible phrases (World English Bible, public domain) in place of the spinner verbs; pick books, refresh rate and translation in a pop-up"
+    }
+  ]
+}
