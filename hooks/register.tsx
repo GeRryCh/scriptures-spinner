@@ -145,8 +145,10 @@ const DEFAULTS: Settings = {
 
 // One verse or passage of the corpus, with its text once downloaded.
 export type Entry = { id: string; label: string; text: string }
-// A book's downloaded text in one translation: "chapter:verse" to text, and the chapters done.
-type Text = { verses: Record<string, string>; done: number[] }
+// A book's downloaded text in one translation: "chapter:verse" to text, and the verses the
+// references need that the translation does not have. A chapter is fetched again whenever the
+// references need a verse that is in neither, so a new verse list downloads what it adds.
+type Text = { verses: Record<string, string>; absent: string[] }
 type Seen = { cycle: number; ids: string[] }
 
 // Change the tag when SpinnerView's fields change: a reload keeps $.state.
@@ -185,7 +187,23 @@ export const refId = (bookId: string, [chapter, start, end]: Ref) => `${bookId} 
 // The chapters a book's references need, in order.
 export const chaptersOf = (bookId: string) => [...new Set((CORPUS[bookId] ?? []).map(r => r[0]))].sort((a, b) => a - b)
 
+// The verses a book's references need, as "chapter:verse".
+export const neededOf = (bookId: string) =>
+  new Set((CORPUS[bookId] ?? []).flatMap(([c, s, e]) => Array.from({ length: e - s + 1 }, (_, i) => `${c}:${s + i}`)))
+
+// The chapters still to fetch: those with a needed verse that is neither stored nor known absent.
+export function pending(bookId: string, text: Text | undefined): number[] {
+  const absent = new Set(text?.absent ?? [])
+  const out = new Set<number>()
+  for (const key of neededOf(bookId)) if (!text?.verses[key] && !absent.has(key)) out.add(Number(key.split(':')[0]))
+  return [...out].sort((a, b) => a - b)
+}
+
 export const clean = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+// The first letter in capitals, past any opening quote or bracket, in every translation: a verse
+// that continues its translation's sentence (common in the Synodal) still opens as a sentence.
+export const capitalize = (text: string) => text.replace(/\p{L}/u, ch => ch.toLocaleUpperCase())
 
 // The entries of a book whose every verse has text.
 export function bookEntries(bookId: string, text: Text | undefined): Entry[] {
@@ -198,7 +216,7 @@ export function bookEntries(bookId: string, text: Text | undefined): Entry[] {
       if (t === undefined) break
       parts.push(t)
     }
-    if (parts.length === ref[2] - ref[1] + 1) out.push({ id: refId(bookId, ref), label: label(bookId, ref), text: parts.join(' ') })
+    if (parts.length === ref[2] - ref[1] + 1) out.push({ id: refId(bookId, ref), label: label(bookId, ref), text: capitalize(parts.join(' ')) })
   }
   return out
 }
@@ -246,7 +264,7 @@ async function saveSettings($: EngineInterface, settings: Settings) {
 
 async function getText($: EngineInterface, translation: string, bookId: string): Promise<Text | undefined> {
   const t = (await $.store.get(textKey(translation, bookId))) as Text | undefined
-  return t && typeof t.verses === 'object' && Array.isArray(t.done) ? t : undefined
+  return t && typeof t.verses === 'object' ? { verses: t.verses, absent: Array.isArray(t.absent) ? t.absent : [] } : undefined
 }
 
 async function getSeen($: EngineInterface): Promise<Seen> {
@@ -276,7 +294,8 @@ async function loadPool($: EngineInterface) {
   for (const id of settings.books) {
     const text = await getText($, settings.translation, id)
     const entries = bookEntries(id, text)
-    books[id] = { done: text?.done.length ?? 0, total: chaptersOf(id).length, entries: entries.length }
+    const chapters = chaptersOf(id)
+    books[id] = { done: chapters.length - pending(id, text).length, total: chapters.length, entries: entries.length }
     next.push(...entries)
   }
   enabled = settings.enabled
@@ -353,19 +372,19 @@ async function fetchChapter($: EngineInterface, translation: string, bookId: str
 // Download the chapters a book still needs, keeping only the verses its references use.
 // Saved after every chapter, so a stopped download goes on where it was.
 async function downloadBook($: EngineInterface, translation: string, b: Book) {
-  const chapters = chaptersOf(b.id)
-  const needed = new Set((CORPUS[b.id] ?? []).flatMap(([c, s, e]) => Array.from({ length: e - s + 1 }, (_, i) => `${c}:${s + i}`)))
-  const text: Text = (await getText($, translation, b.id)) ?? { verses: {}, done: [] }
-  for (const chapter of chapters) {
-    if (text.done.includes(chapter)) continue
+  const needed = neededOf(b.id)
+  const text: Text = (await getText($, translation, b.id)) ?? { verses: {}, absent: [] }
+  const todo = pending(b.id, text)
+  for (const [i, chapter] of todo.entries()) {
     const settings = await loadSettings($)
     if (!settings.enabled || settings.translation !== translation || !settings.books.includes(b.id)) return
-    await setJob($, `${b.name}: chapter ${text.done.length + 1} of ${chapters.length}…`)
+    await setJob($, `${b.name}: chapter ${i + 1} of ${todo.length}…`)
     for (const v of (await fetchChapter($, translation, b.id, chapter)) ?? []) {
       const key = `${chapter}:${v.verse}`
       if (needed.has(key) && v.text) text.verses[key] = v.text
     }
-    text.done.push(chapter)
+    // What the references need from this chapter and the translation lacks.
+    for (const key of needed) if (key.startsWith(`${chapter}:`) && !text.verses[key] && !text.absent.includes(key)) text.absent.push(key)
     await $.store.set(textKey(translation, b.id), text)
     await $.store.set(LOCK_KEY, Date.now())
     await loadPool($)
@@ -392,7 +411,7 @@ async function download($: EngineInterface) {
         const lastFail = failed.get(id)
         if (lastFail !== undefined && Date.now() - lastFail < RETRY_MS) continue
         const text = await getText($, settings.translation, id)
-        if (!text || text.done.length < chaptersOf(id).length) {
+        if (pending(id, text).length) {
           target = BY_ID.get(id)
           break
         }

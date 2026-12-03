@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { bookEntries, chaptersOf, label, wrap } from './register'
+import { bookEntries, capitalize, chaptersOf, label, wrap } from './register'
 
 const NAME = 'scriptures-spinner'
 
@@ -34,7 +34,7 @@ const OBADIAH = Array.from({ length: 21 }, (_, i) => ({ verse: i + 1, text: `Oba
 // Text as the store keeps it: every verse Obadiah's references use.
 const obadiahText = () => ({
   verses: Object.fromEntries(OBADIAH.map(v => [`1:${v.verse}`, `Obadiah verse ${v.verse} with a line break.`])),
-  done: [1],
+  absent: [] as string[],
 })
 
 // In-memory engine: $.state, $.store, the clock, the pane and the API.
@@ -89,6 +89,9 @@ test('helpers: full references, word wrap, whole entries only', () => {
   expect(wrap('Jesus wept.', 100)).toEqual(['Jesus wept.'])
   expect(wrap('abcdefghij kl', 4)).toEqual(['abcd', 'efgh', 'ij', 'kl'])
   expect(chaptersOf('OBA')).toEqual([1])
+  expect(capitalize('вот, вы умышляли против меня зло')).toBe('Вот, вы умышляли против меня зло')
+  expect(capitalize('“and he said')).toBe('“And he said')
+  expect(capitalize('The LORD')).toBe('The LORD')
   // Obadiah 1:3–4 needs both verses: without verse 4 it is left out.
   const partial = obadiahText()
   delete (partial.verses as Record<string, string>)['1:4']
@@ -179,8 +182,8 @@ test('a ticked book downloads in the background; a held lock waits', async ($, o
   await ui.unmount()
   await clock.advance(10_000)
   expect(urls).toEqual(['https://bible-api.com/data/bsb/OBA/1'])
-  const text = store.get('text:bsb:OBA') as { verses: Record<string, string>; done: number[] }
-  expect(text.done).toEqual([1])
+  const text = store.get('text:bsb:OBA') as { verses: Record<string, string>; absent: string[] }
+  expect(text.absent).toEqual([])
   // Only the verses the references use are kept, with whitespace folded.
   expect(Object.keys(text.verses)).toContain('1:15')
   expect(Object.keys(text.verses)).not.toContain('1:2')
@@ -207,4 +210,29 @@ test('the pane ticks books in canonical order and picks a translation and row wi
   await ui.press({ key: 'width' })
   await ui.unmount()
   expect(store.get('settings')).toEqual({ enabled: false, books: ['GEN', 'MAT'], translation: 'kjv', rotate: 0, width: 100 })
+})
+
+test('a verse the list needs but the store lacks is fetched; one the translation lacks is not asked again', async ($, on) => {
+  const store = new Map<string, unknown>()
+  const urls: string[] = []
+  store.set('version', 4)
+  // Obadiah's text without verse 15 (as after the verse list grows); Philemon not there at all,
+  // and the mock API has no Philemon (404), as a partial translation would.
+  const partial = obadiahText()
+  delete (partial.verses as Record<string, string>)['1:15']
+  store.set('text:bsb:OBA', partial)
+  store.set('settings', { enabled: true, books: ['OBA', 'PHM'], translation: 'bsb', rotate: 0, width: 0 })
+  const clock = engine(on, store, urls)
+  engineLine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as any)
+  await clock.advance(10_000)
+  expect(urls).toEqual(['https://bible-api.com/data/bsb/OBA/1', 'https://bible-api.com/data/bsb/PHM/1'])
+  expect((store.get('text:bsb:OBA') as { verses: Record<string, string> }).verses['1:15']).toBe('Obadiah verse 15 with a line break.')
+  expect((store.get('text:bsb:PHM') as { absent: string[] }).absent).toContain('1:16')
+
+  // The next turn finds nothing to fetch.
+  const ui = await $.ui.mount(SPINNER('Baking'))
+  await ui.unmount()
+  await clock.advance(10_000)
+  expect(urls).toHaveLength(2)
 })
