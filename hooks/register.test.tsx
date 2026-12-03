@@ -1,7 +1,6 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
-import type { Settings } from '../types'
-import { entries, firstClause, isStale, locate, parseRefs } from './register'
+import { bookEntries, chaptersOf, label, wrap } from './register'
 
 const NAME = 'scriptures-spinner'
 
@@ -12,25 +11,34 @@ const PANE = {
   props: {
     title: 'Scripture spinner',
     isFocused: true,
-    bodyColumns: 90,
+    bodyColumns: 100,
     placement: 'dock',
-    scroll: { offset: 0, bodyRows: 40 },
+    scroll: { offset: 0, bodyRows: 60 },
     view: {},
   },
 } as const
 
 type Mode = 'requesting' | 'responding' | 'thinking' | 'tool-input' | 'tool-use'
-const SPINNER = (word: string, mode: Mode = 'responding') => ({
+const SPINNER = (word: string, mode: Mode = 'responding', surface = 'terminal') => ({
   plugin: NAME,
   component: 'Spinner',
-  surface: 'terminal',
+  surface,
+  viewport: { columns: 100, rows: 40 },
   props: { word, message: null, suffix: '…', mode },
-}) as const
+}) as any
 
 const ok = (value: unknown) => ({ value })
 
-// In-memory engine: $.state, $.store, the clock, the pane, the model and the API.
-function engine(on: any, store: Map<string, unknown>, calls: { urls: string[]; prompts: string[] }) {
+// Obadiah has one chapter of 21 verses; its references cover ten of them.
+const OBADIAH = Array.from({ length: 21 }, (_, i) => ({ verse: i + 1, text: `Obadiah verse ${i + 1}\nwith a line break.` }))
+// Text as the store keeps it: every verse Obadiah's references use.
+const obadiahText = () => ({
+  verses: Object.fromEntries(OBADIAH.map(v => [`1:${v.verse}`, `Obadiah verse ${v.verse} with a line break.`])),
+  done: [1],
+})
+
+// In-memory engine: $.state, $.store, the clock, the pane and the API.
+function engine(on: any, store: Map<string, unknown>, urls: string[] = []) {
   let version = 0
   let state: unknown
   on('state.get', () => ok({ value: state, version }))
@@ -49,179 +57,154 @@ function engine(on: any, store: Map<string, unknown>, calls: { urls: string[]; p
     store.delete(e.key)
     return ok(undefined)
   })
-  on('clock.sleep', () => ok(undefined))
-  on('clock.after', () => ok(undefined))
   on('ui.open', () => ok({ isPlaced: true }))
   on('ui.toast', () => ok(undefined))
-  on('model.complete', (_: unknown, e: { prompt: string }) => {
-    calls.prompts.push(e.prompt)
-    const text = e.prompt.includes('numbered verse')
-      ? JSON.stringify(['Yahweh is my shepherd', 'not in the verse at all'])
-      : JSON.stringify(['23:1', '46:10'])
-    return ok({ isAnswered: true, text, usage: {} })
-  })
+  on('ui.invalidate', () => ok(undefined))
+  on('command.register', () => ok(undefined))
+  on('session.start', (_: unknown, e: any) => e)
   on('http.fetch', (_: unknown, e: { url: string }) => {
-    calls.urls.push(e.url)
-    const verses = e.url.includes('23')
-      ? [{ chapter: 23, verse: 1, text: 'Yahweh is my shepherd:\nI shall lack nothing.' }]
-      : [{ chapter: 46, verse: 10, text: '“Be still, and know that I am God. I will be exalted among the nations.' }]
-    return ok({ status: 200, ok: true, headers: {}, text: JSON.stringify({ verses }) })
+    urls.push(e.url)
+    if (!e.url.endsWith('/OBA/1')) return ok({ status: 404, ok: false, headers: {}, text: '{}' })
+    return ok({ status: 200, ok: true, headers: {}, text: JSON.stringify({ verses: OBADIAH }) })
   })
+  // Timers ($.clock.after, every, sleep) wait for the test to move this clock.
+  return mock.clock(on, { now: Date.now() })
 }
 
-test('helpers: references, phrase lookup, fallback clause, staleness', () => {
-  expect(parseRefs('["23:1", "23:1", "46:10", "x"]')).toEqual([
-    { chapter: 23, verse: 1 },
-    { chapter: 46, verse: 10 },
-  ])
-  expect(locate("I shall lack nothing.", 'Yahweh is my shepherd: I shall lack nothing.')).toBe('I shall lack nothing')
-  expect(locate("doesn't", 'He who doesn’t love')).toBe('doesn’t')
-  expect(locate('not there', 'Yahweh is my shepherd')).toBeUndefined()
-  expect(firstClause('“Be still, and know that I am God. I will be exalted among the nations.')).toBe(
-    'Be still, and know that I am God',
-  )
-  const psalms = { id: 'PSA', name: 'Psalms', abbr: 'Ps' }
-  expect(entries(psalms, [{ chapter: 23, verse: 1, text: 'Yahweh is my shepherd: I shall lack nothing.' }], ['Yahweh is my shepherd'])).toEqual([
-    'Yahweh is my shepherd (Ps 23:1)',
-  ])
+// The engine's spinner line, as a test stands in for it: its word in one Text.
+function engineLine(on: any, words: string[] = []) {
+  on('ui.render', { component: 'Spinner' }, ($: any, e: any) => {
+    words.push(e.props.word)
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine {e.props.word}</Text>
+  })
+  return words
+}
 
-  const s: Settings = { enabled: true, books: ['PSA'], frequency: 'daily', translation: 'web', rotate: 20 }
-  const now = new Date(2026, 10, 30, 12).getTime()
-  const fresh = { at: now - 3_600_000, translation: 'web' as const, phrases: ['x'] }
-  expect(isStale(undefined, s, 0, now)).toBe(true)
-  expect(isStale(fresh, s, 0, now)).toBe(false)
-  expect(isStale({ ...fresh, translation: 'webbe' }, s, 0, now)).toBe(true)
-  expect(isStale({ ...fresh, at: now - 86_400_000 }, s, 0, now)).toBe(true)
-  expect(isStale({ ...fresh, at: now - 86_400_000 }, { ...s, frequency: 'weekly' }, 0, now)).toBe(false)
-  expect(isStale({ ...fresh, at: 0 }, { ...s, frequency: 'manual' }, 0, now)).toBe(false)
-  expect(isStale(fresh, { ...s, frequency: 'session' }, now, now)).toBe(true)
+test('helpers: full references, word wrap, whole entries only', () => {
+  expect(label('PSA', [23, 1, 6, 'A'])).toBe('Psalm 23:1–6')
+  expect(label('1CO', [13, 4, 4, 'A'])).toBe('1 Corinthians 13:4')
+  expect(label('SNG', [2, 4, 4, ''])).toBe('Song of Solomon 2:4')
+  expect(wrap('The LORD is my shepherd; I shall not want.', 20)).toEqual(['The LORD is my', 'shepherd; I shall', 'not want.'])
+  expect(wrap('Jesus wept.', 100)).toEqual(['Jesus wept.'])
+  expect(wrap('abcdefghij kl', 4)).toEqual(['abcd', 'efgh', 'ij', 'kl'])
+  expect(chaptersOf('OBA')).toEqual([1])
+  // Obadiah 1:3–4 needs both verses: without verse 4 it is left out.
+  const partial = obadiahText()
+  delete (partial.verses as Record<string, string>)['1:4']
+  const ids = bookEntries('OBA', partial).map(e => e.label)
+  expect(ids).not.toContain('Obadiah 1:3–4')
+  expect(ids).toContain('Obadiah 1:15')
+  expect(bookEntries('OBA', obadiahText()).find(e => e.label === 'Obadiah 1:3–4')?.text).toBe(
+    'Obadiah verse 3 with a line break. Obadiah verse 4 with a line break.',
+  )
 })
 
-test('Refresh now: Sonnet picks, bible-api text, checked phrases land in the store', async ($, on) => {
+test('first start clears the v1 store and moves to the default translation', async ($, on) => {
   const store = new Map<string, unknown>()
-  const calls = { urls: [] as string[], prompts: [] as string[] }
-  store.set('settings', { enabled: true, books: ['PSA'], frequency: 'manual', translation: 'web', rotate: 0 })
-  engine(on, store, calls)
+  store.set('settings', { enabled: true, books: ['PSA'], frequency: 'daily', translation: 'web', rotate: 20, layout: 'block' })
+  store.set('cache:PSA', { at: 1, translation: 'web', phrases: ['x'] })
+  store.set('debug:native', '{}')
+  engine(on, store)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as any)
+  expect(store.has('cache:PSA')).toBe(false)
+  expect(store.has('debug:native')).toBe(false)
+  expect(store.get('settings')).toEqual({ enabled: true, books: ['PSA'], translation: 'bsb', rotate: 20 })
+  expect(store.get('version')).toBe(4)
+})
 
-  await $.command.run({ command: NAME, args: '' } as any)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'refresh' })
+test('the spinner line shows the reference; the whole verse follows under it', async ($, on) => {
+  const store = new Map<string, unknown>()
+  store.set('version', 4)
+  store.set('settings', { enabled: true, books: ['OBA'], translation: 'bsb', rotate: 0, width: 0 })
+  store.set('text:bsb:OBA', obadiahText())
+  engine(on, store)
+  const words = engineLine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as any)
+
+  const ui = await $.ui.mount(SPINNER('Baking'))
+  expect(words.at(-1)).toMatch(/^Obadiah 1:\d+(–\d+)?$/)
+  const row = await ui.find({ type: 'Text', text: /^Obadiah verse \d+ with a line break\./ })
+  expect(row).toBeDefined()
   await ui.unmount()
+  // The pick is marked seen in the shared store.
+  expect((store.get('seen') as { ids: string[] }).ids).toHaveLength(1)
 
-  expect(calls.urls).toEqual([
-    'https://bible-api.com/PSA%2023%3A1?translation=web',
-    'https://bible-api.com/PSA%2046%3A10?translation=web',
-  ])
-  expect(calls.prompts[0]).toContain('Book: Psalms.')
-  const cached = store.get('cache:PSA') as { translation: string; phrases: string[] }
-  expect(cached.translation).toBe('web')
-  // The second pick is not in its verse: the first clause stands in.
-  expect(cached.phrases).toEqual(['Yahweh is my shepherd (Ps 23:1)', 'Be still, and know that I am God (Ps 46:10)'])
+  // Off the terminal, Claude Code's own word stays and nothing is marked.
+  const desk = await $.ui.mount(SPINNER('Brewing', 'responding', 'desktop'))
+  expect(words.at(-1)).toBe('Brewing')
+  await desk.unmount()
+  expect((store.get('seen') as { ids: string[] }).ids).toHaveLength(1)
+})
+
+test('no verse repeats until all have shown, then a new cycle starts', async ($, on) => {
+  const store = new Map<string, unknown>()
+  store.set('version', 4)
+  store.set('settings', { enabled: true, books: ['OBA'], translation: 'bsb', rotate: 0, width: 80 })
+  store.set('text:bsb:OBA', obadiahText())
+  engine(on, store)
+  const words = engineLine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as any)
+
+  // Ten references in Obadiah: ten turns show ten different ones.
+  for (let i = 0; i < 10; i++) {
+    const ui = await $.ui.mount(SPINNER(`Turn${i}`))
+    await ui.unmount()
+  }
+  expect(new Set(words.slice(-10)).size).toBe(10)
+  expect(store.get('seen')).toMatchObject({ cycle: 1 })
+  // The eleventh starts cycle 2.
+  const ui = await $.ui.mount(SPINNER('Turn10'))
+  await ui.unmount()
+  expect(store.get('seen')).toMatchObject({ cycle: 2 })
+  expect((store.get('seen') as { ids: string[] }).ids).toHaveLength(1)
+})
+
+test('a ticked book downloads in the background; a held lock waits', async ($, on) => {
+  const store = new Map<string, unknown>()
+  const urls: string[] = []
+  store.set('version', 4)
+  store.set('settings', { enabled: true, books: ['OBA'], translation: 'bsb', rotate: 0, width: 0 })
+  store.set('lock', Date.now())
+  const clock = engine(on, store, urls)
+  engineLine(on)
+  // The start kicks off a download in a timer; another session holds the lock: nothing fetched.
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as any)
+  await clock.advance(10_000)
+  expect(urls).toEqual([])
+
+  // The lock is free: the next turn kicks the download again.
+  store.delete('lock')
+  const ui = await $.ui.mount(SPINNER('Baking'))
+  await ui.unmount()
+  await clock.advance(10_000)
+  expect(urls).toEqual(['https://bible-api.com/data/bsb/OBA/1'])
+  const text = store.get('text:bsb:OBA') as { verses: Record<string, string>; done: number[] }
+  expect(text.done).toEqual([1])
+  // Only the verses the references use are kept, with whitespace folded.
+  expect(Object.keys(text.verses)).toContain('1:15')
+  expect(Object.keys(text.verses)).not.toContain('1:2')
+  expect(text.verses['1:15']).toBe('Obadiah verse 15 with a line break.')
+  expect(store.get('downloads')).toEqual(['text:bsb:OBA'])
   expect(store.has('lock')).toBe(false)
 })
 
-test('the spinner shows a cached phrase; off or empty leaves the engine word', async ($, on) => {
+test('the pane ticks books in canonical order and picks a translation and row width', async ($, on) => {
   const store = new Map<string, unknown>()
-  const calls = { urls: [] as string[], prompts: [] as string[] }
-  store.set('settings', { enabled: true, books: ['PSA'], frequency: 'manual', translation: 'web', rotate: 0 })
-  store.set('cache:PSA', { at: Date.now(), translation: 'web', phrases: ['Yahweh is my shepherd (Ps 23:1)'] })
-  engine(on, store, calls)
-  const words: string[] = []
-  on('ui.render', { component: 'Spinner' }, ($: any, e: any) => {
-    words.push(e.props.word)
-    const { Text } = $.ui.resolve(e)
-    return <Text>{e.props.word}</Text>
-  })
-
-  await $.command.run({ command: NAME, args: '' } as any)
-  const spinner = await $.ui.mount(SPINNER('Baking'))
-  await spinner.unmount()
-  expect(words.at(-1)).toBe('Yahweh is my shepherd (Ps 23:1)')
-  // Manual refresh with a fresh cache: no model call, no fetch.
-  expect(calls.prompts).toEqual([])
-
-  // Another session fetched new phrases: the next turn picks them up from the store.
-  store.set('cache:PSA', { at: Date.now(), translation: 'web', phrases: ['Be still (Ps 46:10)'] })
-  const second = await $.ui.mount(SPINNER('Brewing'))
-  await second.unmount()
-  const third = await $.ui.mount(SPINNER('Churning'))
-  await third.unmount()
-  expect(words.at(-1)).toBe('Be still (Ps 46:10)')
-
-  // Another session turned it off: the next turns show the engine's word.
-  store.set('settings', { enabled: false, books: ['PSA'], frequency: 'manual', translation: 'web', rotate: 0 })
-  const fourth = await $.ui.mount(SPINNER('Dancing'))
-  await fourth.unmount()
-  const off = await $.ui.mount(SPINNER('Evolving'))
-  await off.unmount()
-  expect(words.at(-1)).toBe('Evolving')
-})
-
-test('on each step: the phrase changes when the step changes, not on a plain redraw', async ($, on) => {
-  const store = new Map<string, unknown>()
-  const calls = { urls: [] as string[], prompts: [] as string[] }
-  const phrases = Array.from({ length: 50 }, (_, i) => `phrase ${i} (Ps 1:${i + 1})`)
-  store.set('settings', { enabled: true, books: ['PSA'], frequency: 'manual', translation: 'web', rotate: 'step' })
-  store.set('cache:PSA', { at: Date.now(), translation: 'web', phrases })
-  engine(on, store, calls)
-  const words: string[] = []
-  on('ui.render', { component: 'Spinner' }, ($: any, e: any) => {
-    words.push(e.props.word)
-    const { Text } = $.ui.resolve(e)
-    return <Text>{e.props.word}</Text>
-  })
-
-  await $.command.run({ command: NAME, args: '' } as any)
-  const ui = await $.ui.mount(SPINNER('Baking', 'thinking'))
-  await ui.redraw({ word: 'Baking', message: null, suffix: '…', mode: 'thinking' } as any)
-  const thinking = words.slice(-2)
-  expect(thinking[0]).toBe(thinking[1])
-  // Typing a tool's input and running it are one step.
-  await ui.redraw({ word: 'Baking', message: null, suffix: '…', mode: 'tool-input' } as any)
-  const tool = words.at(-1)
-  await ui.redraw({ word: 'Baking', message: null, suffix: '…', mode: 'tool-use' } as any)
-  expect(words.at(-1)).toBe(tool)
-  // Several step changes: the phrase does change (all equal by chance: 1 in 125,000).
-  const perStep = [thinking[0], tool]
-  for (const mode of ['responding', 'thinking', 'requesting'] as const) {
-    await ui.redraw({ word: 'Baking', message: null, suffix: '…', mode } as any)
-    perStep.push(words.at(-1))
-  }
-  expect(new Set(perStep).size).toBeGreaterThan(1)
-  await ui.unmount()
-  expect(words.every(w => phrases.includes(w))).toBe(true)
-})
-
-test('a second session waits while another holds the fetch lock', async ($, on) => {
-  const store = new Map<string, unknown>()
-  const calls = { urls: [] as string[], prompts: [] as string[] }
-  store.set('settings', { enabled: true, books: ['PSA'], frequency: 'manual', translation: 'web', rotate: 0 })
-  store.set('lock', Date.now())
-  engine(on, store, calls)
-
-  await $.command.run({ command: NAME, args: '' } as any)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'refresh' })
-  await ui.unmount()
-  expect(calls.prompts).toEqual([])
-  expect(store.has('cache:PSA')).toBe(false)
-  expect(store.get('lock')).toBeDefined()
-})
-
-test('the book picker ticks a book and keeps canonical order', async ($, on) => {
-  const store = new Map<string, unknown>()
-  const calls = { urls: [] as string[], prompts: [] as string[] }
-  store.set('settings', { enabled: false, books: ['MAT'], frequency: 'manual', translation: 'web', rotate: 0 })
-  engine(on, store, calls)
-
+  store.set('version', 4)
+  store.set('settings', { enabled: false, books: ['MAT'], translation: 'bsb', rotate: 0, width: 0 })
+  engine(on, store)
   await $.command.run({ command: NAME, args: '' } as any)
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await ui.find({ type: 'Button', key: 'book-GEN' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'tr-kjv' })).toBeDefined()
     await ui.unmount()
   }
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'book-GEN' })
+  await ui.press({ key: 'tr-kjv' })
+  await ui.press({ key: 'width' })
   await ui.unmount()
-  expect((store.get('settings') as { books: string[] }).books).toEqual(['GEN', 'MAT'])
+  expect(store.get('settings')).toEqual({ enabled: false, books: ['GEN', 'MAT'], translation: 'kjv', rotate: 0, width: 100 })
 })

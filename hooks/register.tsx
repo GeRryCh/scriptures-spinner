@@ -1,34 +1,31 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Frequency, Rotate, Settings, SpinnerView, Translation } from '../types'
+import type { BookState, Rotate, Settings, SpinnerView, Width } from '../types'
+import { CORPUS, type Ref } from './corpus'
+import { DEFAULT_TRANSLATION, TRANSLATIONS } from './translations'
 
 // The command, the pane id and the state key all use the plugin's name.
 const NAME = 'scriptures-spinner'
-// The model that picks the verses of a book and cuts them into phrases.
-const MODEL = 'sonnet'
-// Verses asked for per book.
-const PER_BOOK = 40
-// Longest phrase kept, before the reference is added.
-const MAX_PHRASE = 44
 const API = 'https://bible-api.com'
 // bible-api.com allows 15 requests every 30 seconds per IP.
 const GAP_MS = 2_100
 const BACKOFF_MS = 30_000
-// Another session refreshing the same book holds it this long at most.
+// Another session downloading holds the lock this long at most.
 const LOCK_MS = 10 * 60_000
-// A book that failed is not tried again for this long (outside Refresh now).
+// A book that failed is not tried again for this long.
 const RETRY_MS = 10 * 60_000
-const DAY_MS = 86_400_000
-// How often the timer checks whether the phrase is due to change.
+// How often the timer checks whether the verse is due to change.
 const TICK_MS = 2_000
+// The store's layout; older layouts are cleared on start.
+const STORE_VERSION = 4
 
 type Book = { id: string; name: string; abbr: string }
 type Group = { name: string; books: Book[] }
 
 const book = (id: string, name: string, abbr: string): Book => ({ id, name, abbr })
 
-// Book ids are the ones bible-api.com uses (https://bible-api.com/data/web).
+// Book ids are the USFM ids bible-api.com uses (https://bible-api.com/data/bsb).
 export const GROUPS: Group[] = [
   {
     name: 'Torah',
@@ -131,64 +128,114 @@ export const GROUPS: Group[] = [
 const BOOKS = GROUPS.flatMap(g => g.books)
 const BY_ID = new Map(BOOKS.map(b => [b.id, b]))
 const ORDER = new Map(BOOKS.map((b, i) => [b.id, i]))
-
-const FREQUENCIES: Frequency[] = ['session', 'daily', 'weekly', 'manual']
-const FREQUENCY_LABEL: Record<Frequency, string> = {
-  session: 'every session',
-  daily: 'once a day',
-  weekly: 'once a week',
-  manual: 'only on Refresh now',
-}
-const TRANSLATION_LABEL: Record<Translation, string> = {
-  web: 'World English Bible ("Yahweh")',
-  webbe: 'World English Bible, British Edition ("the LORD")',
-}
+const TRANSLATION_IDS = new Set(TRANSLATIONS.map(t => t.id))
 
 const ROTATES: Rotate[] = [0, 'step', 10, 20, 30]
 const ROTATE_LABEL = (r: Rotate) => (r === 0 ? 'every turn' : r === 'step' ? 'on each step' : `every ${r} s`)
+const WIDTHS: Width[] = [0, 100, 80, 60]
+const WIDTH_LABEL = (w: Width) => (w === 0 ? 'terminal width' : `${w} characters`)
 
 const DEFAULTS: Settings = {
   enabled: true,
   books: ['PSA', 'PRO', 'MAT'],
-  frequency: 'daily',
-  translation: 'web',
+  translation: DEFAULT_TRANSLATION,
   rotate: 20,
+  width: 0,
 }
 
-type Cached = { at: number; translation: Translation; phrases: string[] }
-type Verse = { chapter: number; verse: number; text: string }
+// One verse or passage of the corpus, with its text once downloaded.
+export type Entry = { id: string; label: string; text: string }
+// A book's downloaded text in one translation: "chapter:verse" to text, and the chapters done.
+type Text = { verses: Record<string, string>; done: number[] }
+type Seen = { cycle: number; ids: string[] }
 
 // Change the tag when SpinnerView's fields change: a reload keeps $.state.
-const EMPTY: SpinnerView = { settings: DEFAULTS, counts: {}, job: null, error: null, startedAt: 0 }
-const view = atom({ plugin: 'scriptures-spinner', key: 'view' } as const, EMPTY, { shape: 'view-2' })
+const EMPTY: SpinnerView = { settings: DEFAULTS, books: {}, ready: 0, seen: 0, cycle: 1, job: null, error: null }
+const view = atom({ plugin: 'scriptures-spinner', key: 'view' } as const, EMPTY, { shape: 'view-4' })
 
 // What the Spinner hook reads on every redraw: kept in memory, rebuilt from the store.
 let enabled = DEFAULTS.enabled
 let rotate: Rotate = DEFAULTS.rotate
-let pool: string[] = []
+let width: Width = DEFAULTS.width
+let pool: Entry[] = []
+let current: Entry | null = null
 let lastWord = ''
 let lastSlot = ''
-let shown = ''
 // When the Spinner hook last ran: the timer redraws only while a spinner shows.
 let spinnerAt = 0
 let ticking = false
-// The refresh loop: one at a time per session.
+// Steps counted within the current turn, for "on each step".
+let steps = 0
+let lastMode = ''
+// The download loop: one at a time per session.
 let running = false
-const forced = new Set<string>()
 const failed = new Map<string, number>()
 let lastRequest = 0
 
-// ---------- settings and cache in $.store ----------
+// ---------- references and text ----------
+
+// "Psalm 23:1–6", "1 Corinthians 13:4": the full book name; one psalm is a Psalm.
+export function label(bookId: string, [chapter, start, end]: Ref) {
+  const name = bookId === 'PSA' ? 'Psalm' : (BY_ID.get(bookId)?.name ?? bookId)
+  return `${name} ${chapter}:${start}${end > start ? `–${end}` : ''}`
+}
+
+export const refId = (bookId: string, [chapter, start, end]: Ref) => `${bookId} ${chapter}:${start}-${end}`
+
+// The chapters a book's references need, in order.
+export const chaptersOf = (bookId: string) => [...new Set((CORPUS[bookId] ?? []).map(r => r[0]))].sort((a, b) => a - b)
+
+export const clean = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+// The entries of a book whose every verse has text.
+export function bookEntries(bookId: string, text: Text | undefined): Entry[] {
+  if (!text) return []
+  const out: Entry[] = []
+  for (const ref of CORPUS[bookId] ?? []) {
+    const parts: string[] = []
+    for (let v = ref[1]; v <= ref[2]; v++) {
+      const t = text.verses[`${ref[0]}:${v}`]
+      if (t === undefined) break
+      parts.push(t)
+    }
+    if (parts.length === ref[2] - ref[1] + 1) out.push({ id: refId(bookId, ref), label: label(bookId, ref), text: parts.join(' ') })
+  }
+  return out
+}
+
+// Word-wrap a verse into rows of at most `width` characters; a word longer than a row is cut.
+export function wrap(text: string, width: number): string[] {
+  const rows: string[] = []
+  let row = ''
+  for (let word of text.split(' ')) {
+    while (word.length > width) {
+      if (row) rows.push(row)
+      rows.push(word.slice(0, width))
+      word = word.slice(width)
+      row = ''
+    }
+    if (!word) continue
+    if (row && row.length + 1 + word.length > width) {
+      rows.push(row)
+      row = word
+    } else row = row ? `${row} ${word}` : word
+  }
+  if (row) rows.push(row)
+  return rows
+}
+
+// ---------- the store ----------
+
+const textKey = (translation: string, bookId: string) => `text:${translation}:${bookId}`
 
 async function loadSettings($: EngineInterface): Promise<Settings> {
   const raw = ((await $.store.get('settings')) ?? {}) as Partial<Settings>
-  const books = Array.isArray(raw.books) ? raw.books.filter(id => BY_ID.has(id)) : DEFAULTS.books
   return {
     enabled: raw.enabled !== false,
-    books,
-    frequency: FREQUENCIES.includes(raw.frequency as Frequency) ? (raw.frequency as Frequency) : DEFAULTS.frequency,
-    translation: raw.translation === 'webbe' ? 'webbe' : 'web',
+    books: Array.isArray(raw.books) ? raw.books.filter(id => BY_ID.has(id)) : DEFAULTS.books,
+    translation: typeof raw.translation === 'string' && TRANSLATION_IDS.has(raw.translation) ? raw.translation : DEFAULTS.translation,
     rotate: ROTATES.includes(raw.rotate as Rotate) ? (raw.rotate as Rotate) : DEFAULTS.rotate,
+    width: WIDTHS.includes(raw.width as Width) ? (raw.width as Width) : DEFAULTS.width,
   }
 }
 
@@ -197,48 +244,77 @@ async function saveSettings($: EngineInterface, settings: Settings) {
   await loadPool($)
 }
 
-async function getCached($: EngineInterface, id: string): Promise<Cached | undefined> {
-  const cached = (await $.store.get(`cache:${id}`)) as Cached | undefined
-  return cached && Array.isArray(cached.phrases) ? cached : undefined
+async function getText($: EngineInterface, translation: string, bookId: string): Promise<Text | undefined> {
+  const t = (await $.store.get(textKey(translation, bookId))) as Text | undefined
+  return t && typeof t.verses === 'object' && Array.isArray(t.done) ? t : undefined
 }
 
-// Rebuild the in-memory pool from the ticked books cached in the chosen translation.
+async function getSeen($: EngineInterface): Promise<Seen> {
+  const s = (await $.store.get('seen')) as Seen | undefined
+  return s && Array.isArray(s.ids) && typeof s.cycle === 'number' ? s : { cycle: 1, ids: [] }
+}
+
+// The v1 store held fetched phrases per book (cache:<ID>) and a translation of 'web' by
+// default: clear them, and start v2 on the default translation.
+async function migrate($: EngineInterface) {
+  if ((await $.store.get('version')) === STORE_VERSION) return
+  for (const b of BOOKS) await $.store.delete(`cache:${b.id}`)
+  await $.store.delete('debug:native')
+  const raw = ((await $.store.get('settings')) ?? null) as Record<string, unknown> | null
+  if (raw) {
+    const { frequency: _f, layout: _l, ...rest } = raw
+    await $.store.set('settings', { ...rest, translation: DEFAULTS.translation })
+  }
+  await $.store.set('version', STORE_VERSION)
+}
+
+// Rebuild the in-memory pool from the ticked books' text in the chosen translation.
 async function loadPool($: EngineInterface) {
   const settings = await loadSettings($)
-  const counts: SpinnerView['counts'] = {}
-  const next: string[] = []
+  const books: Record<string, BookState> = {}
+  const next: Entry[] = []
   for (const id of settings.books) {
-    const cached = await getCached($, id)
-    if (!cached || cached.translation !== settings.translation) continue
-    counts[id] = { n: cached.phrases.length, at: cached.at }
-    next.push(...cached.phrases)
+    const text = await getText($, settings.translation, id)
+    const entries = bookEntries(id, text)
+    books[id] = { done: text?.done.length ?? 0, total: chaptersOf(id).length, entries: entries.length }
+    next.push(...entries)
   }
   enabled = settings.enabled
   rotate = settings.rotate
+  width = settings.width
   const wasEmpty = pool.length === 0
   pool = next
-  // Phrases just arrived: redraw so a running spinner shows one now.
+  // Text just arrived: redraw so a running spinner shows a verse now.
   if (wasEmpty && pool.length) $.ui.invalidate('ui.render')
-  await update($, view, v => ({ ...v, settings, counts }))
+  const seen = await getSeen($)
+  const ids = new Set(pool.map(e => e.id))
+  await update($, view, v => ({ ...v, settings, books, ready: pool.length, seen: seen.ids.filter(id => ids.has(id)).length, cycle: seen.cycle }))
   return settings
 }
 
-export function isStale(cached: Cached | undefined, settings: Settings, startedAt: number, now: number) {
-  if (!cached || cached.translation !== settings.translation || cached.phrases.length === 0) return true
-  switch (settings.frequency) {
-    case 'session':
-      return cached.at < startedAt
-    case 'daily':
-      return new Date(cached.at).toDateString() !== new Date(now).toDateString()
-    case 'weekly':
-      return now - cached.at >= 7 * DAY_MS
-    case 'manual':
-      return false
+// The next verse: random among the ticked books' verses not seen this cycle. Every session
+// shares the seen list; when nothing is left, a new cycle starts.
+export async function take($: EngineInterface): Promise<Entry | null> {
+  if (pool.length === 0) return null
+  const seen = await getSeen($)
+  const done = new Set(seen.ids)
+  let left = pool.filter(e => !done.has(e.id))
+  let next = seen
+  if (left.length === 0) {
+    next = { cycle: seen.cycle + 1, ids: [] }
+    left = pool
   }
+  // Not the verse just shown, when there is a choice.
+  const choices = left.length > 1 && current ? left.filter(e => e.id !== current!.id) : left
+  const pick = choices[Math.floor(Math.random() * choices.length)]!
+  await $.store.set('seen', { cycle: next.cycle, ids: [...next.ids, pick.id] })
+  return pick
 }
 
-// Several sessions share one store: the first to claim the lock fetches; the
-// others pick its phrases up from the store on their next turn.
+// ---------- downloading ----------
+
+// Several sessions share one store: the first to claim the lock downloads; the others pick
+// its text up from the store on their next turn.
 const LOCK_KEY = 'lock'
 async function claim($: EngineInterface) {
   const held = await $.store.get(LOCK_KEY)
@@ -251,156 +327,57 @@ function setJob($: EngineInterface, job: string | null, error?: string | null) {
   return update($, view, v => ({ ...v, job, error: error === undefined ? v.error : error }))
 }
 
-// ---------- fetching ----------
-
 async function throttle($: EngineInterface) {
   const wait = lastRequest + GAP_MS - Date.now()
   if (wait > 0) await $.clock.sleep(wait)
   lastRequest = Date.now()
 }
 
-export function parseRefs(reply: string) {
-  const seen = new Set<string>()
-  const refs: { chapter: number; verse: number }[] = []
-  for (const m of reply.matchAll(/(\d{1,3})\s*:\s*(\d{1,3})/g)) {
-    const key = `${Number(m[1])}:${Number(m[2])}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    refs.push({ chapter: Number(m[1]), verse: Number(m[2]) })
-  }
-  return refs.slice(0, PER_BOOK)
-}
-
-async function pickRefs($: EngineInterface, book: Book) {
-  const reply = await $.model.complete({
-    model: MODEL,
-    system: 'You know the Bible well and pick verses for short devotional quotes.',
-    prompt: `Book: ${book.name}.
-
-List up to ${PER_BOOK} of the most quotable verses of this book: verses people memorize and quote, that read as encouraging, wise, reverent or beautiful on their own. Prefer verses that hold a short, self-contained clause. Leave out genealogies, lists of names, ritual instructions, curses and violent lines. A short book may have fewer good verses: list only those.
-
-Answer with a JSON array of "chapter:verse" strings, the most quotable first, and nothing else. Example: ["3:16", "1:1"]`,
-    maxTokens: 800,
-    effort: 'low',
-    timeoutMs: 120_000,
-  })
-  if (!reply.isAnswered) throw new Error(`${MODEL} gave no answer (${reply.reason})`)
-  return parseRefs(reply.text)
-}
-
-const clean = (text: string) => text.replace(/\s+/g, ' ').trim()
-
-async function fetchChapter(
-  $: EngineInterface,
-  book: Book,
-  chapter: number,
-  verses: number[],
-  translation: Translation,
-): Promise<Verse[]> {
-  const url = `${API}/${encodeURIComponent(`${book.id} ${chapter}:${verses.join(',')}`)}?translation=${translation}`
+// One chapter's verses, or null when the translation has no such chapter (a partial Bible).
+async function fetchChapter($: EngineInterface, translation: string, bookId: string, chapter: number) {
   for (let attempt = 0; attempt < 3; attempt++) {
     await throttle($)
-    const response = await $.http.fetch(url)
+    const response = await $.http.fetch(`${API}/data/${translation}/${bookId}/${chapter}`)
     if (response.status === 429) {
       await $.clock.sleep(BACKOFF_MS)
       continue
     }
-    if (!response.ok) return []
-    const body = JSON.parse(response.text) as { verses?: { chapter: number; verse: number; text: string }[] }
-    return (body.verses ?? []).map(v => ({ chapter: v.chapter, verse: v.verse, text: clean(v.text) }))
+    if (response.status === 404) return null
+    if (!response.ok) continue
+    const body = JSON.parse(response.text) as { verses?: { verse: number; text: string }[] }
+    return (body.verses ?? []).map(v => ({ verse: Number(v.verse), text: clean(String(v.text)) }))
   }
-  return []
+  throw new Error(`bible-api.com did not answer for ${bookId} ${chapter}`)
 }
 
-// Curly quotes compared as straight ones; one character for one, so indexes match.
-const fold = (text: string) => text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
-const trim = (text: string) => text.replace(/^[\s"'“”‘’(—-]+/, '').replace(/[\s"'“”‘’,;:.!?)—-]+$/, '')
-
-// The phrase as it stands in the verse, or undefined when it is not there.
-export function locate(phrase: string, verse: string) {
-  const want = fold(trim(clean(phrase)))
-  if (!want) return undefined
-  const at = fold(verse).indexOf(want)
-  return at < 0 ? undefined : verse.slice(at, at + want.length)
-}
-
-// Fallback when the model's phrase is not in the verse: the whole verse if short,
-// else its first clause of a good length.
-export function firstClause(verse: string) {
-  const whole = trim(verse)
-  if (whole.length <= MAX_PHRASE) return whole
-  // Sentences and clauses first; split at commas only when none fits.
-  for (const split of [/[;:.!?—]/, /[;:.!?—]|, /]) {
-    for (const part of verse.split(split)) {
-      const t = trim(part)
-      if (t.length >= 12 && t.length <= MAX_PHRASE) return t
+// Download the chapters a book still needs, keeping only the verses its references use.
+// Saved after every chapter, so a stopped download goes on where it was.
+async function downloadBook($: EngineInterface, translation: string, b: Book) {
+  const chapters = chaptersOf(b.id)
+  const needed = new Set((CORPUS[b.id] ?? []).flatMap(([c, s, e]) => Array.from({ length: e - s + 1 }, (_, i) => `${c}:${s + i}`)))
+  const text: Text = (await getText($, translation, b.id)) ?? { verses: {}, done: [] }
+  for (const chapter of chapters) {
+    if (text.done.includes(chapter)) continue
+    const settings = await loadSettings($)
+    if (!settings.enabled || settings.translation !== translation || !settings.books.includes(b.id)) return
+    await setJob($, `${b.name}: chapter ${text.done.length + 1} of ${chapters.length}…`)
+    for (const v of (await fetchChapter($, translation, b.id, chapter)) ?? []) {
+      const key = `${chapter}:${v.verse}`
+      if (needed.has(key) && v.text) text.verses[key] = v.text
     }
+    text.done.push(chapter)
+    await $.store.set(textKey(translation, b.id), text)
+    await $.store.set(LOCK_KEY, Date.now())
+    await loadPool($)
   }
-  return undefined
+  const index = ((await $.store.get('downloads')) ?? []) as string[]
+  const key = textKey(translation, b.id)
+  if (!index.includes(key)) await $.store.set('downloads', [...index, key])
 }
 
-async function pickPhrases($: EngineInterface, verses: Verse[]) {
-  const reply = await $.model.complete({
-    model: MODEL,
-    system: 'You cut Bible verses into short phrases that read well on their own.',
-    prompt: `For each numbered verse, give one phrase that:
-- is copied exactly from that verse: the same words, spelling and capitals, contiguous;
-- is at most ${MAX_PHRASE} characters long;
-- reads well on its own, as an encouraging, wise or reverent line;
-- has no punctuation at its end.
-
-Answer with a JSON array of strings, one per verse, in the same order, and nothing else.
-
-${verses.map((v, i) => `${i + 1}. ${v.text}`).join('\n')}`,
-    maxTokens: 3000,
-    effort: 'low',
-    timeoutMs: 180_000,
-  })
-  if (!reply.isAnswered) return []
-  const array = reply.text.match(/\[[\s\S]*\]/)
-  if (!array) return []
-  try {
-    const parsed: unknown = JSON.parse(array[0])
-    return Array.isArray(parsed) ? parsed.map(p => (typeof p === 'string' ? p : '')) : []
-  } catch {
-    return []
-  }
-}
-
-export function entries(book: Book, verses: Verse[], picks: string[]) {
-  const out: string[] = []
-  verses.forEach((v, i) => {
-    const found = picks[i] ? locate(picks[i], v.text) : undefined
-    const phrase = found && found.length <= MAX_PHRASE ? found : firstClause(v.text)
-    if (phrase) out.push(`${phrase} (${book.abbr} ${v.chapter}:${v.verse})`)
-  })
-  return out
-}
-
-async function fetchBook($: EngineInterface, book: Book, translation: Translation) {
-  await setJob($, `${book.name}: ${MODEL} is picking verses…`)
-  const refs = await pickRefs($, book)
-  if (refs.length === 0) throw new Error(`no verse references in ${MODEL}'s answer`)
-
-  const chapters = new Map<number, number[]>()
-  for (const r of refs) chapters.set(r.chapter, [...(chapters.get(r.chapter) ?? []), r.verse])
-  const byRef = new Map<string, Verse>()
-  let done = 0
-  for (const [chapter, verses] of chapters) {
-    await setJob($, `${book.name}: fetching verses ${done}/${refs.length}…`)
-    for (const v of await fetchChapter($, book, chapter, verses, translation)) byRef.set(`${v.chapter}:${v.verse}`, v)
-    done += verses.length
-  }
-  const verses = refs.map(r => byRef.get(`${r.chapter}:${r.verse}`)).filter((v): v is Verse => !!v)
-  if (verses.length === 0) throw new Error('bible-api.com returned none of the verses')
-
-  await setJob($, `${book.name}: ${MODEL} is choosing phrases…`)
-  return entries(book, verses, await pickPhrases($, verses))
-}
-
-// Refresh every ticked book that is stale (or forced), one at a time. Cheap when
-// nothing is stale: a few store reads.
-async function refresh($: EngineInterface) {
+// Download every ticked book that is not complete in the chosen translation, one at a time.
+// Cheap when all are there: a few store reads.
+async function download($: EngineInterface) {
   if (running) return
   running = true
   const tried = new Set<string>()
@@ -408,49 +385,42 @@ async function refresh($: EngineInterface) {
   try {
     for (;;) {
       const settings = await loadSettings($)
-      if (!settings.enabled && forced.size === 0) break
-      const { startedAt } = await read($, view)
+      if (!settings.enabled) break
       let target: Book | undefined
-      const candidates = [...settings.books, ...[...forced].filter(id => !settings.books.includes(id))]
-      for (const id of candidates) {
+      for (const id of settings.books) {
         if (tried.has(id)) continue
-        const isForced = forced.has(id)
         const lastFail = failed.get(id)
-        if (!isForced && lastFail !== undefined && Date.now() - lastFail < RETRY_MS) continue
-        if (isForced || isStale(await getCached($, id), settings, startedAt, Date.now())) {
+        if (lastFail !== undefined && Date.now() - lastFail < RETRY_MS) continue
+        const text = await getText($, settings.translation, id)
+        if (!text || text.done.length < chaptersOf(id).length) {
           target = BY_ID.get(id)
           break
         }
       }
       if (!target) break
-      // One session at a time fetches, for every book: the API's rate limit is per IP.
+      // One session at a time downloads, for every book: the API's rate limit is per IP.
       if (!claimed && !(await claim($))) break
       claimed = true
-      await $.store.set(LOCK_KEY, Date.now())
       tried.add(target.id)
-      forced.delete(target.id)
       try {
-        const phrases = await fetchBook($, target, settings.translation)
-        if (phrases.length === 0) throw new Error('no phrases survived the checks')
-        await $.store.set(`cache:${target.id}`, { at: Date.now(), translation: settings.translation, phrases })
+        await downloadBook($, settings.translation, target)
         failed.delete(target.id)
         await setJob($, null, null)
       } catch (error) {
         failed.set(target.id, Date.now())
         await setJob($, null, `${target.name}: ${error instanceof Error ? error.message : String(error)}`)
-      } finally {
-        await loadPool($)
       }
     }
   } finally {
     if (claimed) await $.store.delete(LOCK_KEY)
     running = false
     await setJob($, null)
+    await loadPool($)
   }
 }
 
-// Background work runs from a timer callback, outside any hook: a hook's own
-// time, $.clock.sleep included, is capped at 10 seconds, and a fetch takes a minute.
+// Background work runs from a timer callback, outside any hook: a hook's own time,
+// $.clock.sleep included, is capped at 10 seconds, and a download takes minutes.
 function kick($: EngineInterface) {
   $.clock.after(0, () => {
     if (!running) void sync($).catch(error => setJob($, null, String(error)))
@@ -459,7 +429,7 @@ function kick($: EngineInterface) {
 
 async function sync($: EngineInterface) {
   await loadPool($)
-  if (enabled || forced.size) await refresh($)
+  if (enabled) await download($)
 }
 
 // ---------- the pop-up's actions ----------
@@ -477,28 +447,26 @@ async function change($: EngineInterface, patch: Partial<Settings>) {
   kick($)
 }
 
-async function refreshNow($: EngineInterface, ids?: string[]) {
-  const settings = await loadSettings($)
-  for (const id of ids ?? settings.books) forced.add(id)
-  if (running) $.ui.toast('Refresh queued: a refresh is already running.')
-  kick($)
+// Remove the text of every translation but the chosen one.
+async function clearDownloads($: EngineInterface) {
+  const { translation } = await loadSettings($)
+  const index = ((await $.store.get('downloads')) ?? []) as string[]
+  const keep = index.filter(k => k.startsWith(`text:${translation}:`))
+  for (const k of index) if (!keep.includes(k)) await $.store.delete(k)
+  await $.store.set('downloads', keep)
+  $.ui.toast(`Removed ${index.length - keep.length} downloaded books of other translations.`)
 }
 
 function statusText(v: SpinnerView) {
   const s = v.settings
-  const total = Object.values(v.counts).reduce((n, c) => n + c.n, 0)
+  const t = TRANSLATIONS.find(x => x.id === s.translation)
   return [
     `Scripture spinner: ${s.enabled ? 'on' : 'off'}`,
+    `Translation: ${t ? `${t.name} (${t.id})` : s.translation}`,
     `Books: ${s.books.map(id => BY_ID.get(id)?.name ?? id).join(', ') || 'none'}`,
-    `New phrases: ${FREQUENCY_LABEL[s.frequency]} · ${TRANSLATION_LABEL[s.translation]}`,
-    `Phrase changes: ${ROTATE_LABEL(s.rotate)}`,
-    `Phrases ready: ${total}`,
+    `Verse changes: ${ROTATE_LABEL(s.rotate)} · Row width: ${WIDTH_LABEL(s.width)}`,
+    `Verses ready: ${v.ready} · shown this cycle: ${v.seen}`,
   ].join('\n')
-}
-
-const age = (at: number) => {
-  const hours = Math.floor((Date.now() - at) / 3_600_000)
-  return hours < 1 ? 'just now' : hours < 48 ? `${hours}h ago` : `${Math.floor(hours / 24)}d ago`
 }
 
 // ---------- hooks ----------
@@ -507,17 +475,17 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: NAME,
-      description: 'Scripture spinner: pick Bible books, refresh rate and translation',
+      description: 'Scripture spinner: Bible books, translation, row width',
       immediate: true,
     })
-    const { startedAt } = await read($, view)
-    if (!startedAt) await update($, view, v => ({ ...v, startedAt: Date.now() }))
+    await migrate($)
     await loadPool($)
+    kick($)
     if (!ticking) ticking = true
     else return next(e)
     $.clock.every(TICK_MS, () => {
-      // Redraw the spinner when its phrase is due to change, only while a
-      // spinner has drawn lately, so an idle session does nothing.
+      // Redraw the spinner when its verse is due to change, only while a spinner has drawn
+      // lately, so an idle session does nothing.
       if (enabled && typeof rotate === 'number' && rotate > 0 && Date.now() - spinnerAt < 3 * TICK_MS) {
         $.ui.invalidate('ui.render')
       }
@@ -525,30 +493,50 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The line that animates while a turn runs: one phrase per turn, from memory only.
+  // The line that animates while a turn runs: the reference as its word, the verse under it.
   on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
     spinnerAt = Date.now()
     const isNewTurn = e.props.word !== lastWord
     lastWord = e.props.word
-    // A new phrase each turn, and within one at each step or each `rotate` seconds.
-    // Typing a tool's input and running it count as one step.
-    const step = e.props.mode === 'tool-input' ? 'tool-use' : e.props.mode
+    // A new verse each turn, and within one at each step or each `rotate` seconds. A step
+    // starts whenever the mode changes, except typing a tool's input then running that tool
+    // (tool-input then tool-use), which is one step.
+    if (isNewTurn) steps = 0
+    else if (e.props.mode !== lastMode && !(lastMode === 'tool-input' && e.props.mode === 'tool-use')) steps += 1
+    lastMode = e.props.mode
     const slot =
       rotate === 'step'
-        ? `${e.props.word}|${step}`
+        ? `${e.props.word}|${steps}`
         : rotate
           ? `${e.props.word}|${Math.floor(Date.now() / (rotate * 1000))}`
           : e.props.word
-    // A new slot, or phrases arrived mid-turn after an empty start: pick one.
-    if (slot !== lastSlot || (!shown && pool.length)) {
-      lastSlot = slot
-      shown = pool[Math.floor(Math.random() * pool.length)] ?? ''
-    }
-    // Once per turn: pick up what other sessions fetched or changed, then refresh
-    // stale books in the background.
+    // Once per turn: pick up what other sessions downloaded or changed, then download what
+    // is missing in the background.
     if (isNewTurn) kick($)
-    if (!enabled || !shown || e.props.message) return next(e)
-    return next({ ...e, props: { ...e.props, word: shown } })
+    // The desktop app and VS Code draw their own row: they keep Claude Code's words.
+    if (!enabled || e.surface !== 'terminal' || e.props.message) return next(e)
+    if ((slot !== lastSlot || !current) && pool.length) {
+      lastSlot = slot
+      current = await take($)
+    }
+    if (!current) return next(e)
+    const columns = e.viewport?.columns ?? 80
+    const room = Math.max(20, width ? Math.min(width, columns - 4) : columns - 4)
+    // The engine's own line (glyph, shimmer, ellipsis, time, tokens) with the reference as
+    // its word, then the whole verse right under it, in the spinner's color. The engine's
+    // line is an opaque node that keeps a blank row above itself, so it goes first.
+    const { Box, Text } = $.ui.resolve(e)
+    const native = await next({ ...e, props: { ...e.props, word: current.label } })
+    return (
+      <Box flexDirection="column">
+        {native}
+        {wrap(current.text, room).map((row, i) => (
+          <Box key={`verse-${i}`} paddingLeft={2}>
+            <Text color="claude">{row}</Text>
+          </Box>
+        ))}
+      </Box>
+    )
   })
 
   on('command.run', { command: NAME }, async $ => {
@@ -560,7 +548,7 @@ export const register: Register = on => {
       focus: true,
       closeOnEscape: true,
       holdToasts: true,
-      rows: 36,
+      rows: 40,
     })
     if (isPlaced) return { text: 'Scripture spinner settings opened.', isTextDisplayOnly: true }
     // No surface to draw on (claude -p): answer with the status as text.
@@ -573,54 +561,57 @@ export const register: Register = on => {
     const v = await read($, view)
     const s = v.settings
     const room = e.props.bodyColumns ?? 80
-    const cardWidth = Math.max(40, Math.min(96, room - 2))
-    const total = Object.values(v.counts).reduce((n, c) => n + c.n, 0)
-    const sample = pool.slice(0, 3)
+    const cardWidth = Math.max(40, Math.min(110, room - 2))
+    const english = TRANSLATIONS.filter(t => t.language.startsWith('English'))
+    const others = TRANSLATIONS.filter(t => !t.language.startsWith('English'))
+    const tick = (picked: boolean) => (picked ? '(•)' : '( )')
 
     return (
       <Box flexDirection="column" alignItems="center" width="100%">
         <Box flexDirection="column" width={cardWidth} borderStyle="round" borderColor="suggestion" paddingX={2} paddingY={1}>
           <Text bold>Scripture spinner</Text>
-          <Text dimColor>Bible phrases in place of the spinner verbs · text from bible-api.com · picks by {MODEL}</Text>
+          <Text dimColor>A Bible verse under the spinner line while Claude works · text from bible-api.com</Text>
 
           <Box flexDirection="column" marginTop={1}>
             <Button key="toggle" hotkey="t" plain autoFocus label={`Spinner: ${s.enabled ? 'on' : 'off'}`} onPress={() => void change($, { enabled: !s.enabled })} />
             <Button
-              key="frequency"
-              hotkey="f"
-              plain
-              label={`New phrases: ${FREQUENCY_LABEL[s.frequency]}`}
-              onPress={() => void change($, { frequency: FREQUENCIES[(FREQUENCIES.indexOf(s.frequency) + 1) % FREQUENCIES.length] })}
-            />
-            <Button
-              key="translation"
-              hotkey="w"
-              plain
-              label={`Translation: ${TRANSLATION_LABEL[s.translation]}`}
-              onPress={() => void change($, { translation: s.translation === 'web' ? 'webbe' : 'web' })}
-            />
-            <Button
               key="rotate"
               hotkey="c"
               plain
-              label={`Phrase changes: ${ROTATE_LABEL(s.rotate)}`}
+              label={`Verse changes: ${ROTATE_LABEL(s.rotate)}`}
               onPress={() => void change($, { rotate: ROTATES[(ROTATES.indexOf(s.rotate) + 1) % ROTATES.length] })}
             />
-            <Button key="refresh" hotkey="r" plain label="Refresh now" onPress={() => void refreshNow($)} />
+            <Button
+              key="width"
+              hotkey="d"
+              plain
+              label={`Row width: ${WIDTH_LABEL(s.width)}`}
+              onPress={() => void change($, { width: WIDTHS[(WIDTHS.indexOf(s.width) + 1) % WIDTHS.length] })}
+            />
+            <Button key="clear" hotkey="x" plain label="Clear downloads of other translations" onPress={() => void clearDownloads($)} />
           </Box>
 
           <Box flexDirection="column" marginTop={1}>
             <Text>
-              Phrases ready: <Text bold>{total}</Text> from {Object.keys(v.counts).length} of {s.books.length} ticked books
+              Verses ready: <Text bold>{v.ready}</Text> · shown this cycle: {v.seen} · cycle {v.cycle}
             </Text>
             {v.job && <Text color="suggestion">{v.job}</Text>}
             {v.error && <Text color="error">{v.error}</Text>}
-            {sample.map((phrase, i) => (
-              <Text key={`sample-${i}`} dimColor>
-                {'  '}
-                {phrase}
-              </Text>
-            ))}
+          </Box>
+
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>Translation</Text>
+            <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+              {english.map(t => (
+                <Button key={`tr-${t.id}`} plain dimColor={t.id !== s.translation} label={`${tick(t.id === s.translation)} ${t.name}`} onPress={() => void change($, { translation: t.id })} />
+              ))}
+            </Box>
+            <Text dimColor>Other languages</Text>
+            <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+              {others.map(t => (
+                <Button key={`tr-${t.id}`} plain dimColor={t.id !== s.translation} label={`${tick(t.id === s.translation)} ${t.language}: ${t.name}`} onPress={() => void change($, { translation: t.id })} />
+              ))}
+            </Box>
           </Box>
 
           <Box flexDirection="column" marginTop={1}>
@@ -631,8 +622,8 @@ export const register: Register = on => {
                 <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
                   {group.books.map(b => {
                     const ticked = s.books.includes(b.id)
-                    const c = v.counts[b.id]
-                    const note = ticked ? (c ? ` ${c.n} · ${age(c.at)}` : ' pending') : ''
+                    const st = v.books[b.id]
+                    const note = !ticked || !st ? '' : st.done >= st.total ? ` ${st.entries}` : st.done ? ` ${st.done}/${st.total} ch.` : ' waiting'
                     return (
                       <Button
                         key={`book-${b.id}`}
@@ -649,7 +640,7 @@ export const register: Register = on => {
           </Box>
 
           <Box marginTop={1}>
-            <Text dimColor>t on/off · f new phrases · w translation · c phrase changes · r refresh now · Tab and Enter tick books · Esc close</Text>
+            <Text dimColor>t on/off · c verse changes · d row width · x clear downloads · Tab and Enter pick a translation and tick books · Esc close</Text>
           </Box>
         </Box>
       </Box>

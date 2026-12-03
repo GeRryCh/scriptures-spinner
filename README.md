@@ -1,8 +1,17 @@
-# scriptures-spinner
+![scriptures-spinner: Bible verses while your agent works](assets/logo.jpg)
 
-![scriptures-spinner: Bible phrases while your agent works](assets/logo.jpg)
+A Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview) that shows a whole Bible verse while Claude works. The spinner line shows the verse's reference in place of the spinner verb, and the verse follows under it:
 
-A Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview) that replaces the spinner verbs ("Undulating…") with short Bible phrases and their references, such as `The LORD is my shepherd (Ps 23:1)…`. It runs inside Claude Code only.
+![scriptures-spinner in a Claude Code session: the spinner line shows a verse reference and the whole verse under it, changing on each step](assets/demo.gif)
+
+```
+* Psalm 23:1–3… (12s · ↓ 1.2k tokens)
+  The LORD is my shepherd; I shall not want. He makes me lie down in green pastures; He leads
+  me beside quiet waters. He restores my soul; He guides me in the paths of righteousness for
+  the sake of His name.
+```
+
+It runs in Claude Code in the terminal. The desktop app and VS Code keep Claude Code's own verbs.
 
 ## Use
 
@@ -10,26 +19,31 @@ Run `/scriptures-spinner` to open the settings pop-up:
 
 | Key | Setting |
 |---|---|
-| `t` | Turn the spinner phrases on or off. Off shows Claude Code's own verbs. |
-| `f` | How often to fetch new phrases: every session, once a day (default), once a week, or only on Refresh now. |
-| `w` | Translation: World English Bible ("Yahweh") or World English Bible, British Edition ("the LORD"). Both are public domain. |
-| `c` | How often the phrase changes while Claude works: every turn, on each step (thinking, each tool call, answering), or every 10, 20 (default) or 30 seconds. |
-| `r` | Refresh now: fetch new phrases for every ticked book. |
-| Tab, Enter | Tick or untick books. All 66 books are listed, grouped (Torah, History, Wisdom and poetry, Prophets, Gospels and Acts, Letters and Revelation). Psalms, Proverbs and Matthew are ticked at first. |
+| `t` | Turn the verses on or off. Off shows Claude Code's own verbs. |
+| `c` | How often the verse changes while Claude works: every turn, on each step (thinking, each tool call, answering), or every 10, 20 (default) or 30 seconds. |
+| `d` | Row width: the terminal's width (default), or 100, 80 or 60 characters, for a narrower block. |
+| `x` | Remove the downloaded text of every translation except the chosen one. |
+| Tab, Enter | Pick the translation, and tick or untick books. All 66 books are listed, grouped (Torah, History, Wisdom and poetry, Prophets, Gospels and Acts, Letters and Revelation). Psalms, Proverbs and Matthew are ticked at first. |
+
+The translation can be any that [bible-api.com](https://bible-api.com/) serves: the Berean Standard Bible (the default), the World English Bible and its British Edition, the King James Version, the American Standard Version, the Bible in Basic English, Darby, Douay-Rheims, the Open English Bible, and Bibles in 25 other languages. Book names in references stay English.
 
 ## How it works
 
-1. For each ticked book, Claude Sonnet lists up to 40 of its most quotable verses.
-2. The mod fetches the exact text of those verses from [bible-api.com](https://bible-api.com/).
-3. Sonnet cuts each verse to a short phrase. The mod keeps a phrase only if it appears word for word in the fetched verse; otherwise it uses the verse's first clause.
-4. The phrases are kept in the mod's own store and drawn on the spinner. Nothing is written to `settings.json`.
+1. The mod ships a list of about 2,700 verse references across all 66 books: the most cited and best-known verses of each book. It holds references only, no Bible text.
+2. For each ticked book, the mod downloads the chapters it needs from bible-api.com in the chosen translation and keeps the text in its own store. Each book is downloaded once per translation.
+3. While Claude works, the mod shows one verse or passage at a time, always whole, wrapped to the row width. No verse shows twice until every verse of the ticked books has shown once; then a new round starts. All sessions share this list.
 
-Fetching starts in the background on the first turn when the phrases are due, so idle sessions and `claude -p` runs fetch nothing. Until a book's phrases arrive, the spinner shows Claude Code's own verbs.
+Nothing is written to `settings.json`. No AI model is called.
 
-## Costs and limits
+## Limits
 
-- Each book refresh makes two Sonnet calls through your Claude Code session; they count toward your usage.
-- bible-api.com allows 15 requests every 30 seconds per IP address. The mod sends one request per chapter, about 2 seconds apart, so a book takes about a minute. Only one session fetches at a time; the others pick up its phrases on their next turn.
+- bible-api.com allows 15 requests every 30 seconds per IP address, and the mod sends one request per chapter, about 2 seconds apart:
+  - Psalms, Proverbs and Matthew take about 5 minutes;
+  - all 66 books take about an hour, once per translation.
+
+  The download runs in the background, one session at a time; the other sessions pick up its text on their next turn. Until a book's text arrives, the spinner shows Claude Code's own verbs.
+- A verse a translation does not have (different numbering, or a partial Bible such as a New Testament) is skipped, and so is a passage that includes it.
+- Passages are shown whole, so a long one takes several rows: the longest, Daniel 9:24–27, takes about 11 rows at 100 columns.
 
 ## Install
 
@@ -49,4 +63,4 @@ Then run `/scriptures-spinner`. Mods are on by default; the [overview](https://c
 
 ## Credits
 
-Scripture text: World English Bible and World English Bible, British Edition, both public domain, served by [bible-api.com](https://bible-api.com/).
+Scripture text: the translation you choose, served by [bible-api.com](https://bible-api.com/). The Berean Standard Bible is in the public domain.

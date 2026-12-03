@@ -1,7 +1,7 @@
 {
   "name": "scriptures-spinner",
-  "version": "0.3.0",
-  "description": "/scriptures-spinner: short Bible phrases (World English Bible, public domain) in place of the spinner verbs; pick books, refresh rate and translation in a pop-up",
+  "version": "0.4.0",
+  "description": "/scriptures-spinner: a whole Bible verse under the spinner line while Claude works; pick books, translation (public domain, from bible-api.com) and row width in a pop-up",
   "author": {
     "name": "German Velibekov"
   },

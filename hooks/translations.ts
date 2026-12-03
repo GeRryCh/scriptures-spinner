@@ -1,0 +1,53 @@
+// The translations bible-api.com serves (https://bible-api.com/data, read 2026-12-02): English
+// first, then the others by language.
+
+export type Translation = { id: string; name: string; language: string }
+
+export const TRANSLATIONS: Translation[] = [
+  { id: "bsb", name: "Berean Standard Bible", language: "English" },
+  { id: "web", name: "World English Bible", language: "English" },
+  { id: "webbe", name: "World English Bible, British Edition", language: "English (UK)" },
+  { id: "kjv", name: "King James Version", language: "English" },
+  { id: "asv", name: "American Standard Version (1901)", language: "English" },
+  { id: "bbe", name: "Bible in Basic English", language: "English" },
+  { id: "darby", name: "Darby Bible", language: "English" },
+  { id: "dra", name: "Douay-Rheims 1899 American Edition", language: "English" },
+  { id: "oeb-us", name: "Open English Bible, US Edition", language: "English (US)" },
+  { id: "oeb-cw", name: "Open English Bible, Commonwealth Edition", language: "English (UK)" },
+  { id: "cherokee", name: "Cherokee New Testament", language: "Cherokee" },
+  { id: "cuv-simp", name: "Chinese Union Version", language: "Chinese (Simplified)" },
+  { id: "cuv", name: "Chinese Union Version", language: "Chinese (Traditional)" },
+  { id: "bkr", name: "Bible kralická", language: "Czech" },
+  { id: "danish", name: "Danish Bible (OT 1931, NT 1907)", language: "Danish" },
+  { id: "statenvertaling", name: "Statenvertaling (1637)", language: "Dutch" },
+  { id: "biblia", name: "Finnish Bible", language: "Finnish" },
+  { id: "luther1912", name: "Luther Bible 1912", language: "German" },
+  { id: "leningrad", name: "Hebrew Leningrad Codex", language: "Hebrew" },
+  { id: "karoli", name: "Hungarian Károli Bible", language: "Hungarian" },
+  { id: "riveduta", name: "Italian Riveduta (Luzzi, 1924)", language: "Italian" },
+  { id: "bungo", name: "Japanese Bungo (Classical)", language: "Japanese" },
+  { id: "kougo", name: "Japanese Kougo (Colloquial)", language: "Japanese" },
+  { id: "korean", name: "Korean Revised Version (1952/1961)", language: "Korean" },
+  { id: "clementine", name: "Clementine Latin Vulgate", language: "Latin" },
+  { id: "norwegian", name: "Norwegian Bible", language: "Norwegian" },
+  { id: "gdanska", name: "Polish Gdańska Bible", language: "Polish" },
+  { id: "arc1911", name: "Almeida Revista e Corrigida (Lisbon, 1911)", language: "Portuguese" },
+  { id: "tftp", name: "A Bíblia Sagrada, Tradução para Tradutores (New Testament)", language: "Portuguese (Brazil)" },
+  { id: "onbv", name: "Biblica® Open Nova Bíblia Viva 2007", language: "Portuguese (Brazil)" },
+  { id: "bdl", name: "Bíblia Desbloqueada Literal", language: "Portuguese (Brazil)" },
+  { id: "blivre", name: "Bíblia Livre (Textus Receptus, February 2018)", language: "Portuguese (Brazil)" },
+  { id: "blt", name: "Bíblia Livre Para Todos (New Testament)", language: "Portuguese (Brazil)" },
+  { id: "bpm", name: "Bíblia Portuguesa Mundial", language: "Portuguese (Brazil)" },
+  { id: "rccv", name: "Protestant Romanian Corrected Cornilescu Version", language: "Romanian" },
+  { id: "synodal", name: "Russian Synodal Translation", language: "Russian" },
+  { id: "bes", name: "La Biblia en Español Sencillo", language: "Spanish" },
+  { id: "pddpt", name: "Palabra de Dios para ti / God's Word for You", language: "Spanish" },
+  { id: "rv1909", name: "Reina Valera 1909", language: "Spanish" },
+  { id: "vbl", name: "Versión Biblia Libre / Spanish Free Bible Version", language: "Spanish" },
+  { id: "swahili", name: "Swahili Bible", language: "Swahili" },
+  { id: "swedish", name: "Swedish Bible", language: "Swedish" },
+  { id: "tagalog", name: "Tagalog Bible (Ang Dating Biblia)", language: "Tagalog" },
+  { id: "cadman", name: "Vietnamese Cadman Bible 1934", language: "Vietnamese" },
+]
+
+export const DEFAULT_TRANSLATION = 'bsb'
