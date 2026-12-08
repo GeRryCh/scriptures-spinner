@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { bookEntries, capitalize, chaptersOf, label, wrap } from './register'
+import { bookEntries, capitalize, chaptersOf, compareVersions, label, releaseAdvice, wrap } from './register'
 
 const NAME = 'scriptures-spinner'
 
@@ -38,15 +38,25 @@ const obadiahText = () => ({
 })
 
 // In-memory engine: $.state, $.store, the clock, the pane and the API.
-function engine(on: any, store: Map<string, unknown>, urls: string[] = []) {
-  let version = 0
-  let state: unknown
-  on('state.get', () => ok({ value: state, version }))
-  on('state.set', (_: unknown, e: { value: unknown; ifVersion?: number }) => {
+// The mod's files as the folder holds them and as GitHub serves them, by path in the mod.
+type Files = Record<string, string>
+const BUILD_FILES = (version: string, code: string): Files => ({
+  '.claude-plugin/plugin.json': JSON.stringify({ name: NAME, version }),
+  'hooks/register.tsx': code,
+  'hooks/corpus.ts': 'corpus',
+  'hooks/translations.ts': 'translations',
+})
+
+function engine(on: any, store: Map<string, unknown>, urls: string[] = [], folder: Files = {}, github: Files = {}) {
+  // $.state, one value and version per key.
+  const state = new Map<string, { value: unknown; version: number }>()
+  const at = (e: { key: string }) => state.get(e.key) ?? { value: undefined, version: 0 }
+  on('state.get', (_: unknown, e: { key: string }) => ok(at(e)))
+  on('state.set', (_: unknown, e: { key: string; value: unknown; ifVersion?: number }) => {
+    const { version } = at(e)
     if (e.ifVersion !== undefined && e.ifVersion !== version) return ok({ isSet: false, version })
-    state = e.value
-    version += 1
-    return ok({ isSet: true, version })
+    state.set(e.key, { value: e.value, version: version + 1 })
+    return ok({ isSet: true, version: version + 1 })
   })
   on('store.get', (_: unknown, e: { key: string }) => ok(store.get(e.key)))
   on('store.set', (_: unknown, e: { key: string; value: unknown }) => {
@@ -57,6 +67,11 @@ function engine(on: any, store: Map<string, unknown>, urls: string[] = []) {
     store.delete(e.key)
     return ok(undefined)
   })
+  on('fs.read', (_: unknown, e: { path: string }) => {
+    const path = Object.keys(folder).find(p => e.path.endsWith(`/${p}`))
+    if (!path) throw new Error(`ENOENT: ${e.path}`)
+    return ok(folder[path])
+  })
   on('ui.open', () => ok({ isPlaced: true }))
   on('ui.toast', () => ok(undefined))
   on('ui.invalidate', () => ok(undefined))
@@ -64,6 +79,8 @@ function engine(on: any, store: Map<string, unknown>, urls: string[] = []) {
   on('session.start', (_: unknown, e: any) => e)
   on('http.fetch', (_: unknown, e: { url: string }) => {
     urls.push(e.url)
+    const raw = Object.keys(github).find(p => e.url === `https://raw.githubusercontent.com/GeRryCh/scriptures-spinner/main/${p}`)
+    if (raw) return ok({ status: 200, ok: true, headers: {}, text: github[raw] })
     if (!e.url.endsWith('/OBA/1')) return ok({ status: 404, ok: false, headers: {}, text: '{}' })
     return ok({ status: 200, ok: true, headers: {}, text: JSON.stringify({ verses: OBADIAH }) })
   })
@@ -92,6 +109,19 @@ test('helpers: full references, word wrap, whole entries only', () => {
   expect(capitalize('вот, вы умышляли против меня зло')).toBe('Вот, вы умышляли против меня зло')
   expect(capitalize('“and he said')).toBe('“And he said')
   expect(capitalize('The LORD')).toBe('The LORD')
+  expect(compareVersions('0.4.10', '0.4.9')).toBe(1)
+  expect(compareVersions('0.5.0', '0.5.0')).toBe(0)
+  expect(compareVersions('0.4.0', '0.5.0')).toBe(-1)
+  const a = { version: '0.5.0', code: 'aaaaaaa' }
+  const b = { version: '0.5.1', code: 'bbbbbbb' }
+  const base = { root: '/mods/scriptures-spinner', checkedAt: 1 }
+  expect(releaseAdvice({ ...base, running: a, folder: a, github: a }).tone).toBe('success')
+  expect(releaseAdvice({ ...base, running: a, folder: b, github: b }).text).toContain('/reload-plugins')
+  expect(releaseAdvice({ ...base, running: a, folder: a, github: b }).text).toContain('git pull in /mods/scriptures-spinner')
+  expect(releaseAdvice({ ...base, root: '/u/.claude/plugins/cache/x/scriptures-spinner/0.5.0', running: a, folder: a, github: b }).text).toContain(
+    'update scriptures-spinner',
+  )
+  expect(releaseAdvice({ ...base, running: b, folder: b, github: a }).text).toContain('not pushed')
   // Obadiah 1:3–4 needs both verses: without verse 4 it is left out.
   const partial = obadiahText()
   delete (partial.verses as Record<string, string>)['1:4']
@@ -235,4 +265,32 @@ test('a verse the list needs but the store lacks is fetched; one the translation
   await ui.unmount()
   await clock.advance(10_000)
   expect(urls).toHaveLength(2)
+})
+
+test('the pane shows the version this session runs, the folder holds and GitHub has', async ($, on) => {
+  const store = new Map<string, unknown>()
+  store.set('version', 4)
+  store.set('settings', { enabled: true, books: ['OBA'], translation: 'bsb', rotate: 0, width: 0 })
+  store.set('text:bsb:OBA', obadiahText())
+  const folder = BUILD_FILES('0.5.0', 'code one')
+  const github = BUILD_FILES('0.5.0', 'code one')
+  const clock = engine(on, store, [], folder, github)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as any)
+  await $.command.run({ command: NAME, args: '' } as any)
+  // GitHub is checked in the background; let it answer.
+  await clock.advance(1)
+
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Up to date with GitHub/ })).toBeDefined()
+  await ui.unmount()
+
+  // The folder's code changes after the session loaded it: the pane asks for a reload.
+  Object.assign(folder, BUILD_FILES('0.5.1', 'code two'))
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'check' })
+  await clock.advance(1)
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /\/reload-plugins/ })).toBeDefined()
+  await ui.unmount()
 })

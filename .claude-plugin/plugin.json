@@ -1,6 +1,6 @@
 {
   "name": "scriptures-spinner",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "/scriptures-spinner: a whole Bible verse under the spinner line while Claude works; pick books, translation (public domain, from bible-api.com) and row width in a pop-up",
   "author": {
     "name": "German Velibekov"

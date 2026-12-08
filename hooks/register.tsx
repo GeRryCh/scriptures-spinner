@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { BookState, Rotate, Settings, SpinnerView, Width } from '../types'
+import type { BookState, Build, Release, Rotate, Settings, SpinnerView, Width } from '../types'
 import { CORPUS, type Ref } from './corpus'
 import { DEFAULT_TRANSLATION, TRANSLATIONS } from './translations'
 
@@ -19,6 +19,12 @@ const RETRY_MS = 10 * 60_000
 const TICK_MS = 2_000
 // The store's layout; older layouts are cleared on start.
 const STORE_VERSION = 4
+// The published mod, to compare this copy with.
+const GITHUB_RAW = 'https://raw.githubusercontent.com/GeRryCh/scriptures-spinner/main'
+// GitHub is checked again when the pop-up opens this long after the last check.
+const GITHUB_TTL_MS = 5 * 60_000
+// The files whose code makes a build, relative to the mod's folder.
+const CODE_FILES = ['hooks/register.tsx', 'hooks/corpus.ts', 'hooks/translations.ts']
 
 type Book = { id: string; name: string; abbr: string }
 type Group = { name: string; books: Book[] }
@@ -154,6 +160,8 @@ type Seen = { cycle: number; ids: string[] }
 // Change the tag when SpinnerView's fields change: a reload keeps $.state.
 const EMPTY: SpinnerView = { settings: DEFAULTS, books: {}, ready: 0, seen: 0, cycle: 1, job: null, error: null }
 const view = atom({ plugin: 'scriptures-spinner', key: 'view' } as const, EMPTY, { shape: 'view-4' })
+const NO_RELEASE: Release = { running: null, folder: null, github: null, root: '', checkedAt: 0 }
+const release = atom({ plugin: 'scriptures-spinner', key: 'release' } as const, NO_RELEASE, { shape: 'release-1' })
 
 // What the Spinner hook reads on every redraw: kept in memory, rebuilt from the store.
 let enabled = DEFAULTS.enabled
@@ -171,6 +179,8 @@ let steps = 0
 let lastMode = ''
 // The download loop: one at a time per session.
 let running = false
+// Whether this load has read its own build yet.
+let loaded = false
 const failed = new Map<string, number>()
 let lastRequest = 0
 
@@ -476,16 +486,92 @@ async function clearDownloads($: EngineInterface) {
   $.ui.toast(`Removed ${index.length - keep.length} downloaded books of other translations.`)
 }
 
-function statusText(v: SpinnerView) {
+function statusText(v: SpinnerView, r: Release) {
   const s = v.settings
   const t = TRANSLATIONS.find(x => x.id === s.translation)
   return [
     `Scripture spinner: ${s.enabled ? 'on' : 'off'}`,
+    `Version: this session ${buildLabel(r.running)} · folder ${buildLabel(r.folder)} · GitHub ${buildLabel(r.github)}`,
+    releaseAdvice(r).text,
     `Translation: ${t ? `${t.name} (${t.id})` : s.translation}`,
     `Books: ${s.books.map(id => BY_ID.get(id)?.name ?? id).join(', ') || 'none'}`,
     `Verse changes: ${ROTATE_LABEL(s.rotate)} · Row width: ${WIDTH_LABEL(s.width)}`,
     `Verses ready: ${v.ready} · shown this cycle: ${v.seen}`,
   ].join('\n')
+}
+
+// ---------- versions ----------
+
+// The first 7 hex digits of the SHA-256 of the code files, joined in CODE_FILES order.
+export async function fingerprint(texts: string[]) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(texts.join('\0')))
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 7)
+}
+
+// A build from its manifest and code files, each read by `get`; null when any is missing.
+async function readBuild(get: (path: string) => Promise<string>): Promise<Build | null> {
+  try {
+    const manifest = JSON.parse(await get('.claude-plugin/plugin.json')) as { version?: string }
+    const texts = await Promise.all(CODE_FILES.map(get))
+    return { version: String(manifest.version ?? '?'), code: await fingerprint(texts) }
+  } catch {
+    return null
+  }
+}
+
+const folderBuild = ($: EngineInterface) => readBuild(async path => (await $.fs.read(`${$.plugin.root}/${path}`)) as string)
+
+async function githubBuild($: EngineInterface) {
+  return readBuild(async path => {
+    const response = await $.http.fetch(`${GITHUB_RAW}/${path}`)
+    if (!response.ok) throw new Error(`GitHub answered ${response.status} for ${path}`)
+    return response.text
+  })
+}
+
+// -1, 0 or 1 as version a is older, the same or newer than b ("0.4.10" after "0.4.9").
+export function compareVersions(a: string, b: string) {
+  const pa = a.split(/[.-]/).map(Number)
+  const pb = b.split(/[.-]/).map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0
+    const y = pb[i] || 0
+    if (x !== y) return x < y ? -1 : 1
+  }
+  return 0
+}
+
+const same = (a: Build | null, b: Build | null) => !!a && !!b && a.version === b.version && a.code === b.code
+export const buildLabel = (b: Build | null) => (b ? `${b.version} · ${b.code}` : 'unknown')
+
+// What to do, if anything, for this session to run the newest build: one line and its tone.
+export function releaseAdvice(r: Release): { text: string; tone: 'success' | 'warning' | 'dim' } {
+  const installed = r.root.includes('/plugins/cache/')
+  if (r.running && r.folder && !same(r.running, r.folder)) {
+    return { text: `The folder holds ${buildLabel(r.folder)}, newer than this session runs: run /reload-plugins.`, tone: 'warning' }
+  }
+  if (!r.github) {
+    return { text: r.checkedAt ? 'GitHub did not answer; up to date with the folder.' : 'Checking GitHub…', tone: 'dim' }
+  }
+  if (same(r.folder, r.github)) return { text: 'Up to date with GitHub.', tone: 'success' }
+  const order = r.folder ? compareVersions(r.github.version, r.folder.version) : 1
+  if (order > 0 || (order === 0 && installed)) {
+    const how = installed ? 'run /plugin, update scriptures-spinner, then /reload-plugins' : `run git pull in ${r.root}, then /reload-plugins`
+    return { text: `GitHub has ${buildLabel(r.github)}: ${how}.`, tone: 'warning' }
+  }
+  return { text: 'The folder differs from GitHub: changes not pushed yet.', tone: 'dim' }
+}
+
+// Read the folder's build, and GitHub's when the last check is old or `force`.
+async function checkRelease($: EngineInterface, force = false) {
+  const folder = await folderBuild($)
+  await update($, release, r => ({ ...r, folder, root: $.plugin.root }))
+  const { checkedAt } = await read($, release)
+  if (!force && Date.now() - checkedAt < GITHUB_TTL_MS) return
+  const github = await githubBuild($)
+  await update($, release, r => ({ ...r, github, checkedAt: Date.now() }))
 }
 
 // ---------- hooks ----------
@@ -497,6 +583,12 @@ export const register: Register = on => {
       description: 'Scripture spinner: Bible books, translation, row width',
       immediate: true,
     })
+    // The build this load runs: a reload starts the module over, so this is read once per load.
+    if (!loaded) {
+      loaded = true
+      const running = await folderBuild($)
+      await update($, release, r => ({ ...r, running, folder: running, root: $.plugin.root }))
+    }
     await migrate($)
     await loadPool($)
     kick($)
@@ -560,6 +652,8 @@ export const register: Register = on => {
 
   on('command.run', { command: NAME }, async $ => {
     await loadPool($)
+    // Versions: the folder now, and GitHub in the background (the pane redraws when it answers).
+    const checking = checkRelease($)
     // focus + closeOnEscape + holdToasts: the pane behaves as a dialog.
     const { isPlaced } = await $.ui.open({
       id: NAME,
@@ -572,12 +666,15 @@ export const register: Register = on => {
     if (isPlaced) return { text: 'Scripture spinner settings opened.', isTextDisplayOnly: true }
     // No surface to draw on (claude -p): answer with the status as text.
     await $.ui.close({ id: NAME })
-    return { text: statusText(await read($, view)) }
+    await checking
+    return { text: statusText(await read($, view), await read($, release)) }
   })
 
   on('ui.render', { component: 'Pane', requestId: NAME }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const v = await read($, view)
+    const r = await read($, release)
+    const advice = releaseAdvice(r)
     const s = v.settings
     const room = e.props.bodyColumns ?? 80
     const cardWidth = Math.max(40, Math.min(110, room - 2))
@@ -588,7 +685,9 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" alignItems="center" width="100%">
         <Box flexDirection="column" width={cardWidth} borderStyle="round" borderColor="suggestion" paddingX={2} paddingY={1}>
-          <Text bold>Scripture spinner</Text>
+          <Text bold>
+            Scripture spinner <Text dimColor>v{r.running?.version ?? '?'}</Text>
+          </Text>
           <Text dimColor>A Bible verse under the spinner line while Claude works · text from bible-api.com</Text>
 
           <Box flexDirection="column" marginTop={1}>
@@ -658,8 +757,21 @@ export const register: Register = on => {
             ))}
           </Box>
 
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>Version</Text>
+            <Text>
+              This session: <Text bold>{buildLabel(r.running)}</Text>
+            </Text>
+            <Text>
+              Folder: {buildLabel(r.folder)} <Text dimColor>{r.root}</Text>
+            </Text>
+            <Text>GitHub main: {r.github ? buildLabel(r.github) : r.checkedAt ? 'no answer' : 'checking…'}</Text>
+            {advice.tone === 'dim' ? <Text dimColor>{advice.text}</Text> : <Text color={advice.tone}>{advice.text}</Text>}
+            <Button key="check" hotkey="v" plain label="Check versions again" onPress={() => void checkRelease($, true)} />
+          </Box>
+
           <Box marginTop={1}>
-            <Text dimColor>t on/off · c verse changes · d row width · x clear downloads · Tab and Enter pick a translation and tick books · Esc close</Text>
+            <Text dimColor>t on/off · c verse changes · d row width · x clear downloads · v check versions · Tab and Enter pick a translation and tick books · Esc close</Text>
           </Box>
         </Box>
       </Box>

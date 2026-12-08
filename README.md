@@ -23,7 +23,10 @@ Run `/scriptures-spinner` to open the settings pop-up:
 | `c` | How often the verse changes while Claude works: every turn, on each step (thinking, each tool call, answering), or every 10, 20 (default) or 30 seconds. |
 | `d` | Row width: the terminal's width (default), or 100, 80 or 60 characters, for a narrower block. |
 | `x` | Remove the downloaded text of every translation except the chosen one. |
+| `v` | Check the versions again (see below). |
 | Tab, Enter | Pick the translation, and tick or untick books. All 66 books are listed, grouped (Torah, History, Wisdom and poetry, Prophets, Gospels and Acts, Letters and Revelation). Psalms, Proverbs and Matthew are ticked at first. |
+
+The pop-up's Version rows show which build runs where: the one this session loaded, the one in the mod's folder, and the one on GitHub (`main`). Each build is its version and a short code fingerprint, so two copies with the same version but different code tell apart. A line under the rows says what to do: run `/reload-plugins` when the folder holds newer code than the session runs, or update when GitHub is ahead.
 
 The translation can be any that [bible-api.com](https://bible-api.com/) serves: the Berean Standard Bible (the default), the World English Bible and its British Edition, the King James Version, the American Standard Version, the Bible in Basic English, Darby, Douay-Rheims, the Open English Bible, and Bibles in 25 other languages. Book names in references stay English.
 

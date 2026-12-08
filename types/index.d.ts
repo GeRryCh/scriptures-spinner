@@ -35,8 +35,26 @@ export type SpinnerView = {
   error: string | null
 }
 
+// One build of the mod: its manifest version and a short SHA-256 of its hooks code, so two
+// copies with the same version but different code tell apart.
+export type Build = { version: string; code: string }
+
+// Where each build of the mod is, for the version rows of the pop-up.
+export type Release = {
+  // The build this session runs, read from the mod's folder when the module loaded.
+  running: Build | null
+  // The build in the mod's folder now.
+  folder: Build | null
+  // The build on GitHub (main); null until checked or when GitHub did not answer.
+  github: Build | null
+  // The mod's folder, absolute.
+  root: string
+  // When GitHub was last checked (ms since the epoch); 0 never.
+  checkedAt: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    'scriptures-spinner': { view: Shaped<SpinnerView> }
+    'scriptures-spinner': { view: Shaped<SpinnerView>; release: Shaped<Release> }
   }
 }
